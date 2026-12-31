@@ -5,7 +5,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
-use crate::doc::{Camera, Doc, Geom, Inh, NodeId, Pen, Rgba, Seg, Stroke, Z_MIN};
+use crate::doc::{Camera, Doc, Geom, Inh, NodeId, Draft, Rgba, Seg, Stroke, Z_MIN};
 use crate::geom::{Capsule, Far};
 
 /// The light background. Strokes stored in this colour are "paper": they are drawn in
@@ -178,7 +178,7 @@ impl Scene {
     }
 
     /// Rebuild the list for the given camera and view size (in pixels).
-    pub fn build(&mut self, doc: &mut Doc, cam: &Camera, size: DVec2, pen: Option<&Pen>) {
+    pub fn build(&mut self, doc: &mut Doc, cam: &Camera, size: DVec2, draft: Option<&Draft>) {
         self.inst.clear();
         self.bg = self.paper;
         self.half = size * 0.5;
@@ -223,9 +223,9 @@ impl Scene {
                 items.push((s.seq, 0, Item::Stroke(s, base, size * cam.zoom)));
             }
         }
-        if let Some(pen) = pen {
-            let base = (pen.origin - cam.center) * cam.zoom;
-            items.push((pen.stroke.seq, 0, Item::Stroke(&pen.stroke, base, cam.zoom)));
+        if let Some(draft) = draft {
+            let base = (draft.origin - cam.center) * cam.zoom;
+            items.push((draft.stroke.seq, 0, Item::Stroke(&draft.stroke, base, cam.zoom)));
         }
 
         items.sort_by_key(|i| (i.0, i.1));
@@ -358,9 +358,9 @@ mod tests {
         let u = pow2(-12);
         let mid = DVec2::new(0.5 + 3.0 * u, 0.5 - 4.0 * u);
         let half = DVec2::new(4.0, 3.0) * pow2(-4);
-        let mut pen = doc.begin(&cam, mid - half, 5.0 * u, INK);
-        pen.add(mid + half);
-        doc.commit(pen);
+        let mut draft = doc.begin(&cam, mid - half, 5.0 * u, INK);
+        draft.add(mid + half);
+        doc.commit(draft);
         cam.center = DVec2::new(0.5, 0.5);
         doc.normalize(&mut cam);
 
@@ -409,9 +409,9 @@ mod tests {
     fn tiny_worlds_show_then_fade_out() {
         let (mut doc, mut cam) = Doc::new();
         zoom(&mut doc, &mut cam, 300);
-        let mut pen = doc.begin(&cam, cam.at(DVec2::new(-200.0, 0.0)), 8.0 / cam.zoom, INK);
-        pen.add(cam.at(DVec2::new(200.0, 0.0)));
-        doc.commit(pen);
+        let mut draft = doc.begin(&cam, cam.at(DVec2::new(-200.0, 0.0)), 8.0 / cam.zoom, INK);
+        draft.add(cam.at(DVec2::new(200.0, 0.0)));
+        doc.commit(draft);
         let mut scene = Scene::new();
 
         scene.build(&mut doc, &cam, SIZE, None);
@@ -437,13 +437,13 @@ mod tests {
         let red: Rgba = [200, 0, 0, 255];
         // A small mark, drawn deep.
         zoom(&mut doc, &mut cam, 5);
-        let mut pen = doc.begin(&cam, cam.at(DVec2::new(-20.0, 0.0)), 4.0 / cam.zoom, INK);
-        pen.add(cam.at(DVec2::new(20.0, 0.0)));
-        doc.commit(pen);
+        let mut draft = doc.begin(&cam, cam.at(DVec2::new(-20.0, 0.0)), 4.0 / cam.zoom, INK);
+        draft.add(cam.at(DVec2::new(20.0, 0.0)));
+        doc.commit(draft);
         // Then a big red blob over it, drawn from further out.
         zoom(&mut doc, &mut cam, -5);
-        let pen = doc.begin(&cam, cam.center, 40.0 / cam.zoom, red);
-        doc.commit(pen);
+        let draft = doc.begin(&cam, cam.center, 40.0 / cam.zoom, red);
+        doc.commit(draft);
         // Zoomed back in, the blob covers the view and the mark under it is gone.
         zoom(&mut doc, &mut cam, 5);
         let mut scene = Scene::new();
@@ -469,14 +469,14 @@ mod tests {
         for _ in 0..4000 {
             let mut p = DVec2::new(rnd() - 0.5, rnd() - 0.5) * size;
             let mut dir = rnd() * 6.28;
-            let mut pen = doc.begin(&cam, cam.at(p), (1.0 + rnd() * 3.0) / cam.zoom, INK);
+            let mut draft = doc.begin(&cam, cam.at(p), (1.0 + rnd() * 3.0) / cam.zoom, INK);
             for _ in 0..150 {
                 dir += (rnd() - 0.5) * 0.6;
                 p += DVec2::new(dir.cos(), dir.sin()) * 3.0;
-                pen.add(cam.at(p));
+                draft.add(cam.at(p));
                 points += 1;
             }
-            doc.commit(pen);
+            doc.commit(draft);
         }
         let mut scene = Scene::new();
         let mut report = |what: &str, doc: &mut Doc, cam: &Camera| {

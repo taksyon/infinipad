@@ -30,11 +30,11 @@ impl Shot {
 
     /// Draw a polyline given in pixels from the view centre.
     fn draw(&mut self, pts: &[DVec2], r: f64, color: Rgba) {
-        let mut pen = self.doc.begin(&self.cam, self.cam.at(pts[0]), r / self.cam.zoom, color);
+        let mut draft = self.doc.begin(&self.cam, self.cam.at(pts[0]), r / self.cam.zoom, color);
         for p in &pts[1..] {
-            pen.add(self.cam.at(*p));
+            draft.add(self.cam.at(*p));
         }
-        self.doc.commit(pen);
+        self.doc.commit(draft);
     }
 
     /// Zoom by 2^levels around pixel `p`.

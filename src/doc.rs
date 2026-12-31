@@ -152,14 +152,14 @@ impl Camera {
 }
 
 /// A stroke being drawn.
-pub struct Pen {
+pub struct Draft {
     home: NodeId,
     /// The home cell's origin, in the camera cell's coordinates.
     pub origin: DVec2,
     pub stroke: Stroke,
 }
 
-impl Pen {
+impl Draft {
     pub fn add(&mut self, q: DVec2) {
         self.stroke.push(q - self.origin);
     }
@@ -290,18 +290,18 @@ impl Doc {
     }
 
     /// Start a stroke at `q` (camera cell coordinates) with radius `r` (cell units).
-    pub fn begin(&mut self, cam: &Camera, q: DVec2, r: f64, color: Rgba) -> Pen {
+    pub fn begin(&mut self, cam: &Camera, q: DVec2, r: f64, color: Rgba) -> Draft {
         let d = q.floor();
         let home = self.relative(cam.cell, d.x as i64, d.y as i64);
         let seq = self.next_seq;
         self.next_seq += 1;
-        Pen { home, origin: d, stroke: Stroke::new(seq, color, r, q - d) }
+        Draft { home, origin: d, stroke: Stroke::new(seq, color, r, q - d) }
     }
 
-    pub fn commit(&mut self, pen: Pen) -> (NodeId, u64) {
-        let seq = pen.stroke.seq;
-        self.insert(pen.home, Rc::new(pen.stroke));
-        (pen.home, seq)
+    pub fn commit(&mut self, draft: Draft) -> (NodeId, u64) {
+        let seq = draft.stroke.seq;
+        self.insert(draft.home, Rc::new(draft.stroke));
+        (draft.home, seq)
     }
 
     pub fn insert(&mut self, n: NodeId, stroke: Rc<Stroke>) {
@@ -481,9 +481,9 @@ mod tests {
     }
 
     fn line(doc: &mut Doc, cam: &Camera, a: DVec2, b: DVec2, r: f64) {
-        let mut pen = doc.begin(cam, a, r, INK);
-        pen.add(b);
-        doc.commit(pen);
+        let mut draft = doc.begin(cam, a, r, INK);
+        draft.add(b);
+        doc.commit(draft);
     }
 
     /// A slanted stroke whose edge and round end pass through exactly known points.

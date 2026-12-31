@@ -16,10 +16,12 @@ path; the app opens them by name at runtime.
 
 | Input | Action |
 | --- | --- |
-| Left drag, or one finger | Draw |
+| Pen, left drag, or one finger | Draw |
+| Pen eraser end | Paint with the paper colour |
 | Mouse wheel, `+` / `-` | Zoom at the pointer (hold a key to dive) |
 | Two-finger pinch on the screen | Zoom and slide |
 | Middle or right drag, Space + drag | Slide the canvas |
+| Pen side button + move | Slide the canvas |
 | Touchpad two-finger scroll | Slide (with Ctrl: zoom) |
 | `1` to `9` | Colours |
 | `0` | Paper colour (an eraser, for now) |
@@ -28,6 +30,8 @@ path; the app opens them by name at runtime.
 | `B` | Black background on / off (or start with `--dark`) |
 | `H` or Home | Back to the starting view |
 | F11 | Fullscreen |
+
+While the pen is at the screen, touches are ignored, so you can rest your hand.
 
 The readout in the bottom-left corner shows the brush and the zoom:
 `3.2E57` means 3.2 x 10^57 times the starting view.
@@ -58,5 +62,11 @@ nix-shell --run "cargo run --release -- --snapshot /tmp/shots"   # scripted pict
 
 ## Not yet
 
-Nothing is saved when you quit. Next up: pen pressure and smoothing, saving, a real
+Nothing is saved when you quit. The pen draws at a fixed width for now. Next up:
+pen pressure and smoothing, saving, a real
 eraser, cached tiles for very busy drawings, and animated zoom export.
+
+## Dependencies
+
+winit is pinned to a 0.31 beta because that is the first version that reports pens on
+Wayland. Move to the stable release once it is out.

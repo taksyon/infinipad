@@ -13,13 +13,18 @@ use std::time::Instant;
 
 use glam::DVec2;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::cursor::CursorIcon;
+use winit::event::{
+    ButtonSource, ElementState, MouseButton, MouseScrollDelta, PointerKind, PointerSource,
+    TabletToolButton, TabletToolKind, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+use winit::platform::wayland::WindowAttributesWayland;
+use winit::monitor::Fullscreen;
+use winit::window::{Window, WindowAttributes, WindowId};
 
-use doc::{Camera, Doc, NodeId, Pen, Rgba, Stroke};
+use doc::{Camera, Doc, Draft, NodeId, Rgba, Stroke};
 use gpu::Gpu;
 use scene::Scene;
 
@@ -42,8 +47,23 @@ const ZOOM_STEP: f64 = 0.2;
 /// New stroke points must be this many pixels apart.
 const MIN_GAP: f64 = 1.5;
 
+/// What is drawing the current stroke. Each only continues or ends its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Mouse,
+    Finger,
+    Pen,
+}
+
+enum Touch {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
 struct View {
-    window: Arc<Window>,
+    window: Arc<dyn Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
@@ -56,7 +76,9 @@ struct App {
     home: Camera,
     scene: Scene,
 
-    pen: Option<Pen>,
+    /// The stroke being drawn, and what is drawing it.
+    draft: Option<Draft>,
+    tool: Tool,
     undo: Vec<(NodeId, u64)>,
     redo: Vec<(NodeId, Rc<Stroke>)>,
     color: usize,
@@ -71,7 +93,11 @@ struct App {
     panning: bool,
     space: bool,
     mods: ModifiersState,
-    touches: Vec<(u64, DVec2)>,
+    touches: Vec<(usize, DVec2)>,
+    /// The pen is hovering over or touching the window, so touches are a resting hand.
+    pen_near: bool,
+    /// The pen's side button is held: it slides the canvas instead of drawing.
+    pen_pan: bool,
 
     /// Zoom still to be applied, as a natural logarithm. Eased in over a few frames.
     zoom_pending: f64,
@@ -92,7 +118,8 @@ impl App {
             cam,
             home: cam,
             scene,
-            pen: None,
+            draft: None,
+            tool: Tool::Mouse,
             undo: Vec::new(),
             redo: Vec::new(),
             // Start with ink that shows up: white on black.
@@ -105,6 +132,8 @@ impl App {
             space: false,
             mods: ModifiersState::empty(),
             touches: Vec::new(),
+            pen_near: false,
+            pen_pan: false,
             zoom_pending: 0.0,
             last_frame: Instant::now(),
             title: String::new(),
@@ -135,42 +164,48 @@ impl App {
         self.cam.at(p - self.size() * 0.5)
     }
 
-    fn start_stroke(&mut self, p: DVec2) {
+    fn start_stroke(&mut self, p: DVec2, tool: Tool, color: Rgba) {
+        if self.draft.is_some() || self.panning {
+            return;
+        }
         self.zoom_pending = 0.0;
         let r = self.brush_px() / self.cam.zoom;
-        self.pen = Some(self.doc.begin(&self.cam, self.canvas(p), r, PALETTE[self.color]));
+        self.draft = Some(self.doc.begin(&self.cam, self.canvas(p), r, color));
+        self.tool = tool;
         self.last_point = p;
         self.request_redraw();
     }
 
-    fn extend_stroke(&mut self, p: DVec2) {
-        if self.pen.is_none() || p.distance(self.last_point) < MIN_GAP {
+    fn extend_stroke(&mut self, p: DVec2, tool: Tool) {
+        if self.draft.is_none() || self.tool != tool || p.distance(self.last_point) < MIN_GAP {
             return;
         }
         let q = self.canvas(p);
-        if let Some(pen) = &mut self.pen {
-            pen.add(q);
+        if let Some(draft) = &mut self.draft {
+            draft.add(q);
         }
         self.last_point = p;
         self.request_redraw();
     }
 
-    fn end_stroke(&mut self) {
-        if let Some(pen) = self.pen.take() {
-            self.undo.push(self.doc.commit(pen));
+    fn end_stroke(&mut self, tool: Tool) {
+        if self.tool == tool
+            && let Some(draft) = self.draft.take()
+        {
+            self.undo.push(self.doc.commit(draft));
             self.redo.clear();
             self.request_redraw();
         }
     }
 
-    fn cancel_stroke(&mut self) {
-        if self.pen.take().is_some() {
+    fn cancel_stroke(&mut self, tool: Tool) {
+        if self.tool == tool && self.draft.take().is_some() {
             self.request_redraw();
         }
     }
 
     fn undo(&mut self) {
-        if self.pen.is_some() {
+        if self.draft.is_some() {
             return;
         }
         if let Some((node, seq)) = self.undo.pop() {
@@ -182,7 +217,7 @@ impl App {
     }
 
     fn redo(&mut self) {
-        if self.pen.is_some() {
+        if self.draft.is_some() {
             return;
         }
         if let Some((node, stroke)) = self.redo.pop() {
@@ -194,7 +229,7 @@ impl App {
 
     /// Slide the canvas by `d` pixels.
     fn pan(&mut self, d: DVec2) {
-        if self.pen.is_some() {
+        if self.draft.is_some() {
             return;
         }
         self.cam.center -= d / self.cam.zoom;
@@ -204,7 +239,7 @@ impl App {
 
     /// Zoom by `factor`, keeping the canvas under window pixel `p` where it is.
     fn zoom_at(&mut self, p: DVec2, factor: f64) {
-        if self.pen.is_some() || !factor.is_finite() || factor <= 0.0 {
+        if self.draft.is_some() || !factor.is_finite() || factor <= 0.0 {
             return;
         }
         let factor = factor.clamp(1e-3, 1e3);
@@ -217,7 +252,7 @@ impl App {
 
     /// Queue a smooth zoom of `amount` (natural logarithm).
     fn zoom_smooth(&mut self, amount: f64) {
-        if self.pen.is_some() {
+        if self.draft.is_some() {
             return;
         }
         if self.zoom_pending == 0.0 {
@@ -234,7 +269,7 @@ impl App {
     }
 
     fn key(&mut self, key: &Key, pressed: bool) {
-        if let Key::Named(NamedKey::Space) = key {
+        if matches!(key, Key::Character(c) if c.as_str() == " ") {
             self.space = pressed;
         }
         if !pressed {
@@ -272,7 +307,7 @@ impl App {
     fn toggle_dark(&mut self) {
         self.dark = !self.dark;
         self.scene.paper = if self.dark { scene::BLACK } else { scene::PAPER };
-        // Keep the pen visible: swap black ink for white, or back.
+        // Keep the ink visible: swap black ink for white, or back.
         self.color = match (self.dark, self.color) {
             (true, 0) => 8,
             (false, 8) => 0,
@@ -287,31 +322,35 @@ impl App {
     }
 
     fn go_home(&mut self) {
-        if self.pen.is_none() {
+        if self.draft.is_none() {
             self.cam = self.home;
             self.zoom_pending = 0.0;
             self.request_redraw();
         }
     }
 
-    fn touch(&mut self, id: u64, phase: TouchPhase, p: DVec2) {
+    fn touch(&mut self, id: usize, phase: Touch, p: DVec2) {
         let index = self.touches.iter().position(|t| t.0 == id);
         match phase {
-            TouchPhase::Started => {
+            Touch::Down => {
+                // With the pen at the screen, a touch is the hand holding it.
+                if self.pen_near || index.is_some() {
+                    return;
+                }
                 self.touches.push((id, p));
                 match self.touches.len() {
-                    1 => start_or_skip(self, p),
+                    1 => self.start_stroke(p, Tool::Finger, PALETTE[self.color]),
                     // A second finger means the first was the start of a pinch.
-                    2 => self.cancel_stroke(),
+                    2 => self.cancel_stroke(Tool::Finger),
                     _ => {}
                 }
             }
-            TouchPhase::Moved => {
+            Touch::Move => {
                 let Some(i) = index else { return };
                 let old = self.touches[i].1;
                 self.touches[i].1 = p;
                 if self.touches.len() == 1 {
-                    self.extend_stroke(p);
+                    self.extend_stroke(p, Tool::Finger);
                 } else if self.touches.len() == 2 {
                     let other = self.touches[1 - i].1;
                     let (before, after) = ((old + other) * 0.5, (p + other) * 0.5);
@@ -322,23 +361,61 @@ impl App {
                     }
                 }
             }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
+            Touch::Up | Touch::Cancel => {
                 let Some(i) = index else { return };
                 self.touches.remove(i);
                 if self.touches.is_empty() {
-                    if phase == TouchPhase::Ended {
-                        self.end_stroke();
-                    } else {
-                        self.cancel_stroke();
+                    match phase {
+                        Touch::Up => self.end_stroke(Tool::Finger),
+                        _ => self.cancel_stroke(Tool::Finger),
                     }
                 }
             }
         }
+    }
 
-        fn start_or_skip(app: &mut App, p: DVec2) {
-            if !app.panning {
-                app.start_stroke(p);
+    /// The pen came within range of the screen, or left it.
+    fn pen_proximity(&mut self, near: bool) {
+        self.pen_near = near;
+        if near {
+            // Anything a finger was doing was the hand arriving.
+            self.cancel_stroke(Tool::Finger);
+            self.touches.clear();
+        } else {
+            self.end_stroke(Tool::Pen);
+            self.pen_pan = false;
+        }
+    }
+
+    fn pen_button(&mut self, kind: TabletToolKind, button: TabletToolButton, pressed: bool, p: DVec2) {
+        match button {
+            TabletToolButton::Contact if pressed && !self.pen_pan => {
+                // The eraser end of a pen paints with the paper colour.
+                let color = if matches!(kind, TabletToolKind::Eraser) { scene::PAPER } else { PALETTE[self.color] };
+                self.start_stroke(p, Tool::Pen, color);
             }
+            TabletToolButton::Contact => self.end_stroke(Tool::Pen),
+            TabletToolButton::Barrel => self.pen_pan = pressed && self.draft.is_none(),
+            _ => {}
+        }
+    }
+
+    fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        match button {
+            MouseButton::Left if pressed && self.space => self.panning = true,
+            MouseButton::Left if pressed => {
+                if self.touches.is_empty() {
+                    self.start_stroke(self.cursor, Tool::Mouse, PALETTE[self.color]);
+                }
+            }
+            MouseButton::Left => {
+                self.panning = false;
+                self.end_stroke(Tool::Mouse);
+            }
+            MouseButton::Middle | MouseButton::Right => {
+                self.panning = pressed && self.draft.is_none();
+            }
+            _ => {}
         }
     }
 
@@ -354,7 +431,7 @@ impl App {
         }
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    fn redraw(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.view.is_none() {
             return;
         }
@@ -372,7 +449,7 @@ impl App {
         }
 
         let size = self.size();
-        self.scene.build(&mut self.doc, &self.cam, size, self.pen.as_ref());
+        self.scene.build(&mut self.doc, &self.cam, size, self.draft.as_ref());
         let text = hud::zoom_text(self.zoom_log10());
         let (ui, brush) = (self.ui_scale(), self.brush_px());
         hud::draw(&mut self.scene, size, ui, &text, brush, PALETTE[self.color], self.dark);
@@ -419,13 +496,14 @@ impl App {
 }
 
 impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.view.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("infinipad").with_name("infinipad", "infinipad");
-        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        window.set_cursor(CursorIcon::Crosshair);
+        let wayland = WindowAttributesWayland::default().with_name("infinipad", "infinipad");
+        let attrs = WindowAttributes::default().with_title("infinipad").with_platform_attributes(Box::new(wayland));
+        let window: Arc<dyn Window> = Arc::from(event_loop.create_window(attrs).expect("create window"));
+        window.set_cursor(CursorIcon::Crosshair.into());
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
             Box::new(event_loop.owned_display_handle()),
@@ -447,7 +525,7 @@ impl ApplicationHandler for App {
         } else {
             caps.alpha_modes[0]
         };
-        let size = window.inner_size();
+        let size = window.surface_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -466,44 +544,58 @@ impl ApplicationHandler for App {
         self.request_redraw();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => self.resize(size.width, size.height),
+            WindowEvent::SurfaceResized(size) => self.resize(size.width, size.height),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 self.key(&event.logical_key, event.state == ElementState::Pressed);
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                let p = DVec2::new(position.x, position.y).clamp(DVec2::ZERO, self.size());
-                let delta = p - self.cursor;
-                self.cursor = p;
-                if self.panning {
-                    self.pan(delta);
-                } else {
-                    self.extend_stroke(p);
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                match button {
-                    MouseButton::Left if pressed && self.space => self.panning = true,
-                    MouseButton::Left if pressed => {
-                        if !self.panning && self.touches.is_empty() {
-                            self.start_stroke(self.cursor);
+            WindowEvent::PointerMoved { position, source, .. } => {
+                let p = DVec2::new(position.x, position.y);
+                match source {
+                    PointerSource::Touch { finger_id, .. } => self.touch(finger_id.into_raw(), Touch::Move, p),
+                    // The mouse and the pen both move the pointer.
+                    source => {
+                        let p = p.clamp(DVec2::ZERO, self.size());
+                        let delta = p - self.cursor;
+                        self.cursor = p;
+                        let pen = matches!(source, PointerSource::TabletTool { .. });
+                        if self.panning || (pen && self.pen_pan) {
+                            self.pan(delta);
+                        } else {
+                            self.extend_stroke(p, if pen { Tool::Pen } else { Tool::Mouse });
                         }
                     }
-                    MouseButton::Left => {
-                        self.panning = false;
-                        self.end_stroke();
+                }
+            }
+            WindowEvent::PointerButton { state, position, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                let p = DVec2::new(position.x, position.y);
+                match button {
+                    ButtonSource::Mouse(button) => self.mouse_button(button, pressed),
+                    ButtonSource::Touch { finger_id, .. } => {
+                        self.touch(finger_id.into_raw(), if pressed { Touch::Down } else { Touch::Up }, p);
                     }
-                    MouseButton::Middle | MouseButton::Right => {
-                        self.panning = pressed && self.pen.is_none();
+                    ButtonSource::TabletTool { kind, button, .. } => {
+                        self.cursor = p.clamp(DVec2::ZERO, self.size());
+                        self.pen_button(kind, button, pressed, self.cursor);
                     }
                     _ => {}
                 }
             }
+            WindowEvent::PointerEntered { kind: PointerKind::TabletTool(_), .. } => self.pen_proximity(true),
+            WindowEvent::PointerLeft { kind, position, .. } => match kind {
+                PointerKind::TabletTool(_) => self.pen_proximity(false),
+                // A touch that ended normally is already gone; this catches cancelled ones.
+                PointerKind::Touch(finger_id) => {
+                    let p = position.map_or(DVec2::ZERO, |p| DVec2::new(p.x, p.y));
+                    self.touch(finger_id.into_raw(), Touch::Cancel, p);
+                }
+                _ => {}
+            },
             WindowEvent::MouseWheel { delta, .. } => match delta {
                 MouseScrollDelta::LineDelta(_, y) => self.zoom_smooth(y as f64 * ZOOM_STEP),
                 // Touchpad: two fingers slide the canvas, with Ctrl they zoom.
@@ -514,9 +606,9 @@ impl ApplicationHandler for App {
                         self.pan(DVec2::new(d.x, d.y));
                     }
                 }
+                _ => {}
             },
             WindowEvent::PinchGesture { delta, .. } => self.zoom_at(self.cursor, 1.0 + delta),
-            WindowEvent::Touch(t) => self.touch(t.id, t.phase, DVec2::new(t.location.x, t.location.y)),
             _ => {}
         }
     }
@@ -530,5 +622,5 @@ fn main() {
     }
     let event_loop = EventLoop::new().expect("start event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
-    event_loop.run_app(&mut App::new(dark)).expect("event loop");
+    event_loop.run_app(Box::new(App::new(dark))).expect("event loop");
 }
